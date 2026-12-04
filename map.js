@@ -1,5 +1,5 @@
 'use strict';
-const repo = 'timwang2001/niubei';
+const registry = 'https://niubei-dining-registry.silly-ant-2617.chatgpt.site/entries';
 const el = id => document.getElementById(id);
 const cities = {
   上海:[31.23,121.47],北京:[39.9,116.4],深圳:[22.54,114.06],广州:[23.13,113.26],杭州:[30.27,120.15],
@@ -51,32 +51,30 @@ function render(){
     card.append(node('span',r.icon||'🍚','icon'),desc);
     card.onclick=()=>{map.setView(r.coords,Math.max(map.getZoom(),3));m.openPopup();if(matchMedia('(max-width:760px)').matches)el('map').scrollIntoView({block:'center'});};
     el('list').append(card);
+    const ownerKey=r.id && localStorage.getItem('niubei.entry.'+r.id);
+    if(ownerKey){
+      const remove=node('button','撤下我的饭点','refresh');
+      remove.onclick=async()=>{
+        if(!confirm('从群友地图撤下这个饭点？'))return;
+        remove.disabled=true;
+        try{
+          await changeEntry('DELETE',ownerKey);
+          localStorage.removeItem('niubei.entry.'+r.id);
+          await refresh();
+        }catch{remove.disabled=false;el('status').textContent='撤下失败，请稍后重试。';}
+      };
+      el('list').append(remove);
+    }
   }
 }
 function switchMode(next){chosen=true;mode=next;overview();render();}
 el('demo').onclick=()=>switchMode('demo');el('real').onclick=()=>switchMode('real');el('reset').onclick=overview;
-function readEntry(issue){
-  if(issue.pull_request||!issue.title.startsWith('[饭点]'))return;
-  const raw=(issue.body||'').match(/^```json\s*\n([^\n]+)\n```/m);
-  if(!raw)return;
-  try{
-    const r=JSON.parse(raw[1]);
-    if(![r.city,r.host,r.meal].every(s=>typeof s==='string'&&s.trim()&&s.length<=80))return;
-    if(!Array.isArray(r.coords)||r.coords.length!==2||!r.coords.every(Number.isFinite)||Math.abs(r.coords[0])>85||Math.abs(r.coords[1])>180)return;
-    return {city:r.city,host:r.host,meal:r.meal,coords:r.coords};
-  }catch{return;}
-}
 async function refresh(){
   el('refresh').disabled=true;loadState='loading';render();
   try{
-    const all=[];
-    for(let page=1;;page++){
-      const resp=await fetch('https://api.github.com/repos/'+repo+'/issues?state=open&per_page=100&page='+page,{signal:AbortSignal.timeout(15000)});
-      if(!resp.ok)throw Error();
-      const batch=await resp.json();all.push(...batch.map(readEntry).filter(Boolean));
-      if(batch.length<100)break;
-    }
-    records=all;loadState='ready';if(!chosen)mode=records.length?'real':'demo';
+    const response=await fetch(registry,{cache:'no-store',signal:AbortSignal.timeout(15000)});
+    if(!response.ok)throw Error();
+    records=await response.json();loadState='ready';if(!chosen)mode=records.length?'real':'demo';
   }catch{loadState='error';}
   finally{el('refresh').disabled=false;render();}
 }
@@ -86,15 +84,29 @@ for(const city of Object.keys(cities)){const opt=document.createElement('option'
 function updateCity(){const custom=!!fields.city.value.trim()&&!Object.hasOwn(cities,fields.city.value.trim());el('custom').hidden=!custom;for(const n of ['lat','lon']){fields[n].required=custom;fields[n].disabled=!custom;}}
 fields.city.oninput=updateCity;updateCity();
 el('add').onclick=()=>el('dialog').showModal();el('close').onclick=()=>el('dialog').close();
-form.onsubmit=e=>{
+async function changeEntry(method,key,entry){
+  const response=await fetch(registry,{method,headers:{'Content-Type':'application/json','X-Entry-Key':key},body:JSON.stringify(entry),signal:AbortSignal.timeout(20000)});
+  if(!response.ok)throw Error();
+  return response.json();
+}
+let draftKey;
+form.onsubmit=async e=>{
   e.preventDefault();
   for(const n of ['host','city','meal']){fields[n].value=fields[n].value.trim();}
   if(!form.reportValidity())return;
   const city=fields.city.value,host=fields.host.value,meal=fields.meal.value;
   const coords=Object.hasOwn(cities,city)?cities[city]:[fields.lat.valueAsNumber,fields.lon.valueAsNumber];
-  const url=new URL('https://github.com/'+repo+'/issues/new');
-  url.searchParams.set('title','[饭点] '+city+' · '+host);
-  url.searchParams.set('body',meal+'\n\n```json\n'+JSON.stringify({city,host,meal,coords})+'\n```');
-  window.open(url,'_blank','noopener,noreferrer');
+  const submit=form.querySelector('[type=submit]');
+  if(submit.disabled)return;
+  submit.disabled=true;el('feedback').textContent='正在发布…';
+  try{
+    draftKey ||= crypto.randomUUID();
+    const row=await changeEntry('POST',draftKey,{city,host,meal,coords});
+    localStorage.setItem('niubei.entry.'+row.id,draftKey);
+    draftKey=null;chosen=true;mode='real';
+    form.reset();updateCity();el('feedback').textContent='';el('dialog').close();
+    await refresh();
+  }catch{el('feedback').textContent='发布未确认，请重试。';}
+  finally{submit.disabled=false;}
 };
 refresh();
