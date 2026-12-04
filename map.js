@@ -26,13 +26,36 @@ for(const [name,coords] of [['北美洲',[58,-102]],['南美洲',[-19,-60]],['�
   L.marker(coords,{interactive:false,keyboard:false,icon:L.divIcon({className:'geo-label',html:name,iconSize:[66,20]})}).addTo(map);
 }
 const pins=L.layerGroup().addTo(map);
-let records=[], mode='real', loadState='loading', chosen=false;
+const sharedParams=new URLSearchParams(location.hash.slice(1));
+function sharedEntry(params){
+  if(params.get('mealmap')!=='1')return null;
+  const entry={};
+  for(const [name,max] of [['host',30],['city',50],['meal',80]]){
+    const value=(params.get(name)||'').trim();
+    if(!value || value.length>max)return null;
+    entry[name]=value;
+  }
+  const coords=['lat','lon'].map(name=>params.get(name)?.trim());
+  if(coords.some(v=>!v))return null;
+  entry.coords=coords.map(Number);
+  if(!entry.coords.every(Number.isFinite)||Math.abs(entry.coords[0])>85||Math.abs(entry.coords[1])>180)return null;
+  return entry;
+}
+let shared=sharedEntry(sharedParams);
+let records=[], mode=shared?'shared':'real', loadState='loading', chosen=Boolean(shared);
+el('shared').hidden=!shared;
+const sessionKeys=new Map();
+function ownerKeyFor(id){
+  try{return localStorage.getItem('niubei.entry.'+id)||sessionKeys.get(id);}
+  catch{return sessionKeys.get(id);}
+}
 function node(tag,txt,cls){const n=document.createElement(tag);n.textContent=txt;if(cls)n.className=cls;return n;}
 function render(){
-  const demo=mode==='demo', rows=demo?examples:records;
+  const demo=mode==='demo', fromLink=mode==='shared', rows=fromLink?[shared]:demo?examples:records;
+  el('shared').setAttribute('aria-pressed',fromLink);
   el('demo').setAttribute('aria-pressed',demo);el('real').setAttribute('aria-pressed',!demo);
-  el('mode').textContent=demo?'示例地图':'群友饭点';
-  el('status').textContent=demo?'示例预览 · 3 城 3 桌':loadState==='loading'?'正在读取群友名册…':loadState==='error'?'名册读取失败，点下方更新重试。':rows.length?rows.length+' 桌已登记':'还没有群友登记，来开第一桌吧。';
+  el('mode').textContent=demo?'示例地图':fromLink?'群友分享':'群友饭点';
+  el('status').textContent=fromLink?'来自群分享链接 · 1 桌':demo?'示例预览 · 3 城 3 桌':loadState==='loading'?'正在读取群友名册…':loadState==='error'?'名册读取失败，点下方更新重试。':rows.length?rows.length+' 桌已登记':'还没有群友登记，来开第一桌吧。';
   el('list').replaceChildren();pins.clearLayers();
   // One marker per location lets overlapping hosts share a single popup.
   const grouped=new Map();
@@ -51,7 +74,7 @@ function render(){
     card.append(node('span',r.icon||'🍚','icon'),desc);
     card.onclick=()=>{map.setView(r.coords,Math.max(map.getZoom(),3));m.openPopup();if(matchMedia('(max-width:760px)').matches)el('map').scrollIntoView({block:'center'});};
     el('list').append(card);
-    const ownerKey=r.id && localStorage.getItem('niubei.entry.'+r.id);
+    const ownerKey=r.id && ownerKeyFor(r.id);
     if(ownerKey){
       const remove=node('button','撤下我的饭点','refresh');
       remove.onclick=async()=>{
@@ -59,7 +82,8 @@ function render(){
         remove.disabled=true;
         try{
           await changeEntry('DELETE',ownerKey);
-          localStorage.removeItem('niubei.entry.'+r.id);
+          sessionKeys.delete(r.id);
+          try{localStorage.removeItem('niubei.entry.'+r.id);}catch{}
           await refresh();
         }catch{remove.disabled=false;el('status').textContent='撤下失败，请稍后重试。';}
       };
@@ -67,46 +91,99 @@ function render(){
     }
   }
 }
-function switchMode(next){chosen=true;mode=next;overview();render();}
+function switchMode(next){
+  chosen=true;mode=next;
+  if(next==='shared')map.setView(shared.coords,3);else overview();
+  render();
+}
+el('shared').onclick=()=>switchMode('shared');
+window.addEventListener('hashchange',()=>{
+  const next=sharedEntry(new URLSearchParams(location.hash.slice(1)));
+  if(next){
+    shared=next;el('shared').hidden=false;switchMode('shared');
+  }
+});
 el('demo').onclick=()=>switchMode('demo');el('real').onclick=()=>switchMode('real');el('reset').onclick=overview;
+async function registryRequest(options={},timeout=15000){
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),timeout);
+  try{
+    const response=await fetch(registry,{...options,signal:controller.signal});
+    if(!response.ok)throw Error('登记服务返回 HTTP '+response.status+'。');
+    return await response.json();
+  }finally{clearTimeout(timer);}
+}
 async function refresh(){
   el('refresh').disabled=true;loadState='loading';render();
   try{
-    const response=await fetch(registry,{cache:'no-store',signal:AbortSignal.timeout(15000)});
-    if(!response.ok)throw Error();
-    records=await response.json();loadState='ready';if(!chosen)mode=records.length?'real':'demo';
+    records=await registryRequest({cache:'no-store'});loadState='ready';if(!chosen)mode=records.length?'real':'demo';
   }catch{loadState='error';}
   finally{el('refresh').disabled=false;render();}
 }
 el('refresh').onclick=refresh;
 const form=el('entry'), fields=form.elements;
 for(const city of Object.keys(cities)){const opt=document.createElement('option');opt.value=city;el('cities').append(opt);}
-function updateCity(){const custom=!!fields.city.value.trim()&&!Object.hasOwn(cities,fields.city.value.trim());el('custom').hidden=!custom;for(const n of ['lat','lon']){fields[n].required=custom;fields[n].disabled=!custom;}}
+function updateCity(){const custom=!!fields.city.value.trim()&&!Object.prototype.hasOwnProperty.call(cities,fields.city.value.trim());el('custom').hidden=!custom;for(const n of ['lat','lon']){fields[n].required=custom;fields[n].disabled=!custom;}}
 fields.city.oninput=updateCity;updateCity();
 el('add').onclick=()=>el('dialog').showModal();el('close').onclick=()=>el('dialog').close();
 async function changeEntry(method,key,entry){
-  const response=await fetch(registry,{method,headers:{'Content-Type':'application/json','X-Entry-Key':key},body:JSON.stringify(entry),signal:AbortSignal.timeout(20000)});
-  if(!response.ok)throw Error();
-  return response.json();
+  return registryRequest({method,headers:{'Content-Type':'application/json','X-Entry-Key':key},body:JSON.stringify(entry)},20000);
+}
+function entryFromForm(){
+  for(const n of ['host','city','meal'])fields[n].value=fields[n].value.trim();
+  updateCity();
+  if(!form.reportValidity())return null;
+  const city=fields.city.value,host=fields.host.value,meal=fields.meal.value;
+  const coords=Object.prototype.hasOwnProperty.call(cities,city)?cities[city]:[fields.lat.valueAsNumber,fields.lon.valueAsNumber];
+  return {city,host,meal,coords};
+}
+form.addEventListener('input',()=>{el('share-box').hidden=true;el('copy-result').textContent='';});
+el('make-link').onclick=()=>{
+  const entry=entryFromForm();
+  if(!entry)return;
+  const url=new URL(location.pathname,location.origin);
+  url.hash=new URLSearchParams({mealmap:'1',host:entry.host,city:entry.city,meal:entry.meal,lat:entry.coords[0],lon:entry.coords[1]}).toString();
+  el('share-url').value=url.href;
+  el('share-box').hidden=false;
+  el('copy-result').textContent='';
+  el('share-box').scrollIntoView({block:'nearest'});
+};
+el('copy-link').onclick=async()=>{
+  const input=el('share-url');
+  try{await navigator.clipboard.writeText(input.value);el('copy-result').textContent='已复制，可以发到群里了。';}
+  catch{input.focus();input.select();input.setSelectionRange(0,input.value.length);el('copy-result').textContent='长按已选中的链接，选择复制。';}
+};
+function newEntryKey(){
+  const bytes=crypto.getRandomValues(new Uint8Array(16));
+  bytes[6]=(bytes[6]&15)|64;
+  bytes[8]=(bytes[8]&63)|128;
+  const hex=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+  return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
 }
 let draftKey;
 form.onsubmit=async e=>{
   e.preventDefault();
-  for(const n of ['host','city','meal']){fields[n].value=fields[n].value.trim();}
-  if(!form.reportValidity())return;
-  const city=fields.city.value,host=fields.host.value,meal=fields.meal.value;
-  const coords=Object.hasOwn(cities,city)?cities[city]:[fields.lat.valueAsNumber,fields.lon.valueAsNumber];
+  const entry=entryFromForm();
+  if(!entry)return;
   const submit=form.querySelector('[type=submit]');
   if(submit.disabled)return;
   submit.disabled=true;el('feedback').textContent='正在发布…';
   try{
-    draftKey ||= crypto.randomUUID();
-    const row=await changeEntry('POST',draftKey,{city,host,meal,coords});
-    localStorage.setItem('niubei.entry.'+row.id,draftKey);
+    if(!draftKey)draftKey=newEntryKey();
+    const row=await changeEntry('POST',draftKey,entry);
+    sessionKeys.set(row.id,draftKey);
+    let persisted=true;
+    try{localStorage.setItem('niubei.entry.'+row.id,draftKey);}catch{persisted=false;}
     draftKey=null;chosen=true;mode='real';
-    form.reset();updateCity();el('feedback').textContent='';el('dialog').close();
+    form.reset();el('share-box').hidden=true;updateCity();el('feedback').textContent='';el('dialog').close();
+    records=[row,...records.filter(r=>r.id!==row.id)];loadState='ready';render();
     await refresh();
-  }catch{el('feedback').textContent='发布未确认，请重试。';}
+    el('status').textContent=persisted?'饭点已发布。':'饭点已发布。浏览器限制了存储，可在关闭本页前撤下。';
+  }catch(error){
+    const detail=error.name==='AbortError'?'等待登记服务超时。':error.message.startsWith('登记服务返回')?error.message:'当前浏览器未能确认登记结果。';
+    el('feedback').textContent=detail+'可重试，或点下方「生成群分享链接」。';
+  }
   finally{submit.disabled=false;}
 };
+if(shared)map.setView(shared.coords,3);
 refresh();
